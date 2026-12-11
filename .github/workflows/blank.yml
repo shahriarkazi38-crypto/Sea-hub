@@ -1,0 +1,922 @@
+--[[
+  100 Days at Sea Hub  |  Luau, Delta executor
+  STATUS: written, NOT run inside the game.
+  Every name pattern in Config is UNMEASURED (a guess). Confirm them with Dex
+  (workspace tree) and fix them in Settings > Name patterns, or edit Config below.
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LP = Players.LocalPlayer
+local VERSION = "v1.0"
+
+local env = (getgenv and getgenv()) or _G
+if env.SeaHubUnload then pcall(env.SeaHubUnload) end
+
+-- ===================== CONFIG (all UNMEASURED guesses) =====================
+local Config = {
+	GrinderNames = { "grinder" },
+	FireNames = { "campfire", "bonfire" },
+	ChestNames = { "chest" },
+	ChildNames = { "child", "kid" },
+	ItemNames = {},            -- you fill this: names of items to bring (e.g. wood, scrap)
+	AttackRemote = "",         -- optional RemoteEvent name; empty = only Tool:Activate()
+	MaxItemSize = 40,          -- studs, bounding-size cap for grabbable units (uncalibrated)
+	BoatFallbackCap = 30,      -- studs/s base cap for non-VehicleSeat boats, uncalibrated
+}
+
+local S = {
+	killAura = false, auraRange = 25,
+	autoGrinder = false, autoFire = false,
+	autoChest = false, autoChild = false,
+	boat = false, boatMult = 2,
+	fov = false, fovValue = 90,
+	espPlayers = false, espChildren = false, espChests = false, espItems = false,
+}
+
+-- ===================== ITEM CATALOG (keywords are UNMEASURED guesses) =====================
+-- Matching is a case-insensitive substring test on the item's Name.
+-- The "(n)" next to each entry in the dropdown is how many matches the scan found in YOUR game:
+-- 0 means the keyword guess is wrong for this game, use the DETECTED list instead.
+local Catalog = {
+	{ group = "Wood & Fuel", entries = {
+		{ "Wood Planks", { "plank" } },
+		{ "Driftwood", { "driftwood" } },
+		{ "Logs", { "log" } },
+		{ "Barrels", { "barrel" } },
+		{ "Crates", { "crate" } },
+		{ "Wooden Stools / Furniture", { "stool", "furniture", "chair", "table" } },
+		{ "Sawmill / Tree Plot Wood", { "sawmill", "treeplot", "tree plot", "wood" } },
+		{ "Gas Canisters", { "canister", "gas can", "gascan" } },
+		{ "Gas Drums", { "drum" } },
+		{ "Coal / Fuel", { "coal", "fuel" } },
+	} },
+	{ group = "Metal & Scrap", entries = {
+		{ "Scrap Metal", { "scrap" } },
+		{ "Metal Sheets", { "sheet" } },
+		{ "Pipes", { "pipe" } },
+		{ "Gears", { "gear" } },
+		{ "Anchors", { "anchor" } },
+		{ "Floating Metal Debris", { "metal", "debris", "iron", "steel" } },
+	} },
+	{ group = "Enemy Drops & Special Materials", entries = {
+		{ "Ghost Goop / Goo", { "goop", "goo" } },
+		{ "Essences (all colors)", { "essence" } },
+		{ "Tentacles", { "tentacle" } },
+		{ "Bones", { "bone" } },
+		{ "Monster / Pirate Drops", { "drop", "pirate", "monster" } },
+	} },
+	{ group = "Food & Misc", entries = {
+		{ "Raw Fish", { "fish" } },
+		{ "Seafood / Crabs", { "crab", "seafood", "shrimp", "lobster", "squid" } },
+		{ "Meat", { "meat", "steak" } },
+		{ "Fruits / Coconuts", { "coconut", "fruit", "apple", "banana" } },
+		{ "Cooked Food", { "cooked", "roast", "grilled" } },
+		{ "Junk / Trash", { "junk", "trash", "garbage", "bottle" } },
+	} },
+}
+local CatalogByKey = {}
+for _, grp in ipairs(Catalog) do
+	for _, e in ipairs(grp.entries) do CatalogByKey["c:" .. e[1]] = e[2] end
+end
+
+-- Selection state: all = "Select All"; keys = { ["c:Label"] = true, ["d:ExactName"] = true }
+local Sel = {
+	grinder = { all = false, keys = {} },
+	fire = { all = false, keys = {} },
+}
+local function selectionMatches(sel, lname)
+	if sel.all then return true end
+	for key in pairs(sel.keys) do
+		local kws = CatalogByKey[key]
+		if kws then
+			for _, k in ipairs(kws) do
+				if lname:find(k, 1, true) then return true end
+			end
+		elseif key:sub(1, 2) == "d:" and lname == key:sub(3):lower() then
+			return true
+		end
+	end
+	return false
+end
+local scanHooks = {}
+
+-- ===================== STATE / CLEANUP =====================
+local unloaded = false
+local conns = {}
+local function track(c) conns[#conns + 1] = c return c end
+
+local lastErr
+local function safe(f, ...)
+	local ok, e = pcall(f, ...)
+	if not ok and e ~= lastErr then lastErr = e warn("[SeaHub]", e) end
+end
+local function loop(interval, fn)
+	task.spawn(function()
+		while not unloaded do safe(fn) task.wait(interval) end
+	end)
+end
+
+-- ===================== WORLD HELPERS =====================
+local function matchAny(name, list)
+	name = name:lower()
+	for _, p in ipairs(list) do
+		if p ~= "" and name:find(p, 1, true) then return true end
+	end
+	return false
+end
+local function categorize(name)
+	if matchAny(name, Config.GrinderNames) then return "grinder" end
+	if matchAny(name, Config.FireNames) then return "fire" end
+	if matchAny(name, Config.ChestNames) then return "chest" end
+	if matchAny(name, Config.ChildNames) then return "child" end
+	if matchAny(name, Config.ItemNames) then return "item" end
+end
+local function getRoot()
+	local c = LP.Character
+	return c and c:FindFirstChild("HumanoidRootPart")
+end
+local function posOf(i)
+	if i:IsA("Model") then
+		local ok, cf = pcall(i.GetPivot, i)
+		if ok then return cf.Position end
+	elseif i:IsA("BasePart") then
+		return i.Position
+	end
+end
+local function inPlayerChar(inst)
+	for _, pl in ipairs(Players:GetPlayers()) do
+		local c = pl.Character
+		if c and inst:IsDescendantOf(c) then return true end
+	end
+	return false
+end
+local function hasMatchingAncestor(inst, cat)
+	local p = inst.Parent
+	while p and p ~= Workspace do
+		if p:IsA("Model") and categorize(p.Name) == cat then return true end
+		p = p.Parent
+	end
+	return false
+end
+
+local World = { grinders = {}, fires = {}, chests = {}, children = {}, items = {}, humanoids = {}, grabbables = {}, detected = {} }
+local onScanned = function() end
+
+-- A "grabbable" is an unanchored part (or its parent Model), not a player, NPC, boat seat or oversized object.
+local function collectGrabbable(inst, grab, seen, det)
+	if not inst:IsA("BasePart") or inst.Anchored or inst:IsA("Terrain") then return end
+	local unit = inst
+	local p = inst.Parent
+	if p and p:IsA("Model") then unit = p end
+	if seen[unit] then return end
+	seen[unit] = true
+	if inPlayerChar(unit) then return end
+	if unit:IsA("Model") then
+		if unit:FindFirstChildWhichIsA("Humanoid", true) or unit:FindFirstChildWhichIsA("BaseSeat", true) then return end
+		local ok, size = pcall(unit.GetExtentsSize, unit)
+		if not ok or size.Magnitude > Config.MaxItemSize then return end
+	else
+		if inst:IsA("BaseSeat") or inst.Size.Magnitude > Config.MaxItemSize then return end
+	end
+	local cat = categorize(unit.Name)
+	if cat == "grinder" or cat == "fire" or cat == "chest" or cat == "child" then return end
+	grab[#grab + 1] = unit
+	det[unit.Name] = (det[unit.Name] or 0) + 1
+end
+
+local function scan()
+	local g, f, c, ch, it, hs = {}, {}, {}, {}, {}, {}
+	local grab, seen, det = {}, {}, {}
+	local n = 0
+	for _, inst in ipairs(Workspace:GetDescendants()) do
+		n += 1
+		if n % 4000 == 0 then task.wait() if unloaded then return end end
+		collectGrabbable(inst, grab, seen, det)
+		if inst:IsA("Humanoid") then
+			local m = inst.Parent
+			if m and m:IsA("Model") and not Players:GetPlayerFromCharacter(m) then hs[#hs + 1] = inst end
+		elseif inst:IsA("Model") or inst:IsA("BasePart") then
+			local cat = categorize(inst.Name)
+			if cat and not (inst:IsA("BasePart") and hasMatchingAncestor(inst, cat)) and not inPlayerChar(inst) then
+				local bucket = (cat == "grinder" and g) or (cat == "fire" and f) or (cat == "chest" and c)
+					or (cat == "child" and ch) or it
+				bucket[#bucket + 1] = inst
+			end
+		end
+	end
+	World.grinders, World.fires, World.chests, World.children, World.items, World.humanoids = g, f, c, ch, it, hs
+	World.grabbables, World.detected = grab, det
+	onScanned()
+	for _, h in ipairs(scanHooks) do safe(h) end
+end
+
+local function nearest(list, from)
+	local best, bd
+	for _, i in ipairs(list) do
+		if i.Parent then
+			local p = posOf(i)
+			if p then
+				local d = (p - from).Magnitude
+				if not bd or d < bd then best, bd = i, d end
+			end
+		end
+	end
+	return best
+end
+
+local function trigger(inst)
+	local fired = false
+	local function try(d)
+		if d:IsA("ProximityPrompt") and fireproximityprompt then
+			pcall(fireproximityprompt, d) fired = true
+		elseif d:IsA("ClickDetector") and fireclickdetector then
+			pcall(fireclickdetector, d) fired = true
+		end
+	end
+	try(inst)
+	for _, d in ipairs(inst:GetDescendants()) do try(d) end
+	return fired
+end
+
+-- ===================== FEATURES =====================
+local remoteCache
+local function findRemote(name)
+	if name == "" then return nil end
+	if remoteCache and remoteCache.Name == name and remoteCache.Parent then return remoteCache end
+	for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+		if d:IsA("RemoteEvent") and d.Name == name then remoteCache = d return d end
+	end
+end
+
+local function auraStep()
+	local root = getRoot()
+	if not root then return end
+	local best, bd, bp
+	for _, h in ipairs(World.humanoids) do
+		local m = h.Parent
+		if m and h.Health > 0 and categorize(m.Name) ~= "child" then
+			local p = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+			if p then
+				local d = (p.Position - root.Position).Magnitude
+				if d <= S.auraRange and (not bd or d < bd) then best, bd, bp = h, d, p end
+			end
+		end
+	end
+	if not best then return end
+	root.CFrame = CFrame.lookAt(root.Position, Vector3.new(bp.Position.X, root.Position.Y, bp.Position.Z))
+	local tool = LP.Character and LP.Character:FindFirstChildOfClass("Tool")
+	if tool then tool:Activate() end
+	local r = findRemote(Config.AttackRemote)
+	if r then r:FireServer(best.Parent) end
+end
+
+local function bringStep(targetList, sel)
+	local root = getRoot()
+	if not root then return end
+	if not sel.all and next(sel.keys) == nil then return end
+	local target = nearest(targetList, root.Position)
+	if not target then return end
+	local tp = posOf(target)
+	if not tp then return end
+	local moved = 0
+	for _, unit in ipairs(World.grabbables) do
+		if moved >= 5 then break end
+		if unit.Parent and not unit:IsDescendantOf(target) and selectionMatches(sel, unit.Name:lower()) then
+			local ip = posOf(unit)
+			if ip and (ip - tp).Magnitude > 8 then
+				local part = unit:IsA("Model") and (unit.PrimaryPart or unit:FindFirstChildWhichIsA("BasePart", true)) or unit
+				if part and part:IsA("BasePart") and not part.Anchored then
+					local dest = CFrame.new(tp + Vector3.new(math.random(-2, 2), 5, math.random(-2, 2)))
+					if unit:IsA("Model") then unit:PivotTo(dest) else unit.CFrame = dest end
+					part.AssemblyLinearVelocity = Vector3.zero
+					moved += 1
+				end
+			end
+		end
+	end
+end
+
+local doneChest, doneChild = {}, {}
+local function interactNearest(list, done)
+	local root = getRoot()
+	if not root then return end
+	local best, bd
+	for _, i in ipairs(list) do
+		if i.Parent and (not done[i] or os.clock() - done[i] > 30) then
+			local p = posOf(i)
+			if p then
+				local d = (p - root.Position).Magnitude
+				if not bd or d < bd then best, bd = i, d end
+			end
+		end
+	end
+	if not best then return end
+	done[best] = os.clock()
+	root.CFrame = CFrame.new(posOf(best) + Vector3.new(0, 4, 0))
+	task.wait(0.2)
+	trigger(best)
+end
+
+-- Boat speed
+local seatOrig, boatActive = {}, false
+local function restoreBoat()
+	for seat, o in pairs(seatOrig) do
+		if seat.Parent then seat.MaxSpeed = o.max seat.Torque = o.tq end
+	end
+	seatOrig = {}
+end
+local function boatStep()
+	local char = LP.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local seat = hum and hum.SeatPart
+	if not seat then return end
+	if seat:IsA("VehicleSeat") then
+		if not seatOrig[seat] then seatOrig[seat] = { max = seat.MaxSpeed, tq = seat.Torque } end
+		local o = seatOrig[seat]
+		seat.MaxSpeed = o.max * S.boatMult
+		seat.Torque = o.tq * S.boatMult
+	else
+		local root = seat.AssemblyRootPart
+		if root then
+			local v = root.AssemblyLinearVelocity
+			local h = Vector3.new(v.X, 0, v.Z)
+			if h.Magnitude > 2 and h.Magnitude < Config.BoatFallbackCap * S.boatMult then
+				local nh = h * (1 + 0.04 * (S.boatMult - 1))
+				root.AssemblyLinearVelocity = Vector3.new(nh.X, v.Y, nh.Z)
+			end
+		end
+	end
+end
+
+-- ===================== GUI ROOT =====================
+local BG, PANEL = Color3.fromRGB(14, 22, 40), Color3.fromRGB(26, 38, 64)
+local ACCENT, OFFC = Color3.fromRGB(59, 130, 246), Color3.fromRGB(60, 70, 95)
+local TEXT, SUB, RED = Color3.fromRGB(235, 240, 250), Color3.fromRGB(150, 165, 195), Color3.fromRGB(220, 50, 50)
+
+local function new(class, props, kids)
+	local i = Instance.new(class)
+	for k, v in pairs(props or {}) do i[k] = v end
+	for _, k in ipairs(kids or {}) do k.Parent = i end
+	return i
+end
+local function corner(r) return new("UICorner", { CornerRadius = UDim.new(0, r or 8) }) end
+
+local gui = new("ScreenGui", { Name = "SeaHub", ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999 })
+do
+	local ok = pcall(function()
+		gui.Parent = (gethui and gethui()) or CoreGui
+	end)
+	if not ok or not gui.Parent then gui.Parent = LP:WaitForChild("PlayerGui") end
+end
+local espFolder = new("Folder", { Name = "SeaHubESP", Parent = gui })
+
+local main = new("Frame", {
+	Size = UDim2.fromOffset(580, 350), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+	BackgroundColor3 = BG, BackgroundTransparency = 0.04, BorderSizePixel = 0, Active = true, Parent = gui,
+}, { corner(12), new("UIStroke", { Color = Color3.fromRGB(70, 100, 170), Transparency = 0.5, Thickness = 1 }) })
+local scale = new("UIScale", { Parent = main })
+local function fitScale()
+	local vp = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
+	scale.Scale = math.min(1, vp.X / 620, vp.Y / 400)
+end
+fitScale()
+
+local function toast(msg)
+	local l = new("TextLabel", {
+		Text = msg, Size = UDim2.fromOffset(320, 28), AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -20),
+		BackgroundColor3 = PANEL, TextColor3 = TEXT, Font = Enum.Font.GothamMedium, TextSize = 13, Parent = gui,
+	}, { corner(8) })
+	task.delay(3, function() l:Destroy() end)
+end
+
+-- Top bar
+local top = new("Frame", { Size = UDim2.new(1, 0, 0, 38), BackgroundTransparency = 1, Active = true, Parent = main })
+local function txt(parent, text, props)
+	local l = new("TextLabel", {
+		BackgroundTransparency = 1, Text = text, TextColor3 = TEXT, Font = Enum.Font.GothamMedium, TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left, Parent = parent,
+	})
+	for k, v in pairs(props or {}) do l[k] = v end
+	return l
+end
+txt(top, "100 Days at Sea", { Position = UDim2.fromOffset(14, 3), Size = UDim2.fromOffset(200, 18), Font = Enum.Font.GothamBold, TextSize = 14 })
+txt(top, "Hub  |  " .. LP.Name, { Position = UDim2.fromOffset(14, 20), Size = UDim2.fromOffset(200, 14), TextSize = 11, TextColor3 = SUB })
+
+local function chip(text, xFromRight, w)
+	return txt(top, text, {
+		Size = UDim2.fromOffset(w, 20), Position = UDim2.new(1, -xFromRight, 0, 9), BackgroundTransparency = 0,
+		BackgroundColor3 = PANEL, TextXAlignment = Enum.TextXAlignment.Center, TextSize = 11,
+	})
+end
+local chipVer = chip(VERSION, 330, 44) corner(10).Parent = chipVer
+local chipFps = chip("-- fps", 282, 58) corner(10).Parent = chipFps
+local chipPing = chip("-- ms", 220, 58) corner(10).Parent = chipPing
+
+local function topBtn(text, xFromRight, color, cb)
+	local b = new("TextButton", {
+		Text = text, Size = UDim2.fromOffset(26, 22), Position = UDim2.new(1, -xFromRight, 0, 8), BackgroundColor3 = color,
+		BackgroundTransparency = 0.3, TextColor3 = TEXT, Font = Enum.Font.GothamBold, TextSize = 12, AutoButtonColor = true, Parent = top,
+	}, { corner(6) })
+	b.MouseButton1Click:Connect(cb)
+	return b
+end
+
+-- Dragging
+do
+	local dragging, startPos, startMouse
+	top.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			dragging, startMouse, startPos = true, i.Position, main.Position
+		end
+	end)
+	track(UIS.InputChanged:Connect(function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+			local d = i.Position - startMouse
+			main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end))
+	track(UIS.InputEnded:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then dragging = false end
+	end))
+end
+
+-- Body
+local body = new("Frame", { Size = UDim2.new(1, 0, 1, -40), Position = UDim2.fromOffset(0, 40), BackgroundTransparency = 1, Parent = main })
+local sidebar = new("Frame", { Size = UDim2.new(0, 146, 1, -8), Position = UDim2.fromOffset(8, 0), BackgroundColor3 = PANEL, BackgroundTransparency = 0.35, Parent = body }, { corner(10) })
+local search = new("TextBox", {
+	PlaceholderText = "Search", Text = "", Size = UDim2.new(1, -16, 0, 28), Position = UDim2.fromOffset(8, 8), BackgroundColor3 = BG,
+	TextColor3 = TEXT, PlaceholderColor3 = SUB, Font = Enum.Font.Gotham, TextSize = 13, ClearTextOnFocus = false, Parent = sidebar,
+}, { corner(8) })
+local tabList = new("ScrollingFrame", {
+	Size = UDim2.new(1, -16, 1, -52), Position = UDim2.fromOffset(8, 44), BackgroundTransparency = 1, BorderSizePixel = 0,
+	ScrollBarThickness = 0, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), Parent = sidebar,
+}, { new("UIListLayout", { Padding = UDim.new(0, 4) }) })
+local content = new("Frame", { Size = UDim2.new(1, -170, 1, -8), Position = UDim2.fromOffset(162, 0), BackgroundTransparency = 1, Parent = body })
+
+local pages, tabBtns = {}, {}
+local function selectTab(name)
+	for n, p in pairs(pages) do p.Visible = (n == name) end
+	for n, b in pairs(tabBtns) do b.BackgroundTransparency = (n == name) and 0.1 or 1 end
+end
+local function addTab(name)
+	local b = new("TextButton", {
+		Text = "  " .. name, Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = ACCENT, BackgroundTransparency = 1, TextColor3 = TEXT,
+		Font = Enum.Font.GothamMedium, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left, AutoButtonColor = false, Parent = tabList,
+	}, { corner(8) })
+	local pg = new("ScrollingFrame", {
+		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3,
+		AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), Visible = false, Parent = content,
+	}, { new("UIListLayout", { Padding = UDim.new(0, 6) }), new("UIPadding", { PaddingRight = UDim.new(0, 6) }) })
+	b.MouseButton1Click:Connect(function() selectTab(name) end)
+	pages[name], tabBtns[name] = pg, b
+	return pg
+end
+search:GetPropertyChangedSignal("Text"):Connect(function()
+	local q = search.Text:lower()
+	for n, b in pairs(tabBtns) do b.Visible = (q == "") or (n:lower():find(q, 1, true) ~= nil) end
+end)
+
+-- Widgets
+local function row(page, h)
+	return new("Frame", { Size = UDim2.new(1, 0, 0, h or 34), BackgroundColor3 = PANEL, BackgroundTransparency = 0.25, BorderSizePixel = 0, Parent = page }, { corner(8) })
+end
+local function section(page, text)
+	txt(page, text, { Size = UDim2.new(1, 0, 0, 18), TextColor3 = SUB, TextSize = 11, Font = Enum.Font.GothamBold })
+end
+local function toggle(page, text, key, cb)
+	local r = row(page, 34)
+	txt(r, text, { Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -70, 1, 0) })
+	local sw = new("TextButton", { Text = "", AutoButtonColor = false, Size = UDim2.fromOffset(38, 20), Position = UDim2.new(1, -48, 0.5, -10), BackgroundColor3 = OFFC, Parent = r }, { new("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+	local knob = new("Frame", { Size = UDim2.fromOffset(16, 16), Position = UDim2.fromOffset(2, 2), BackgroundColor3 = Color3.new(1, 1, 1), Parent = sw }, { new("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+	local function render()
+		sw.BackgroundColor3 = S[key] and ACCENT or OFFC
+		knob.Position = S[key] and UDim2.fromOffset(20, 2) or UDim2.fromOffset(2, 2)
+	end
+	sw.MouseButton1Click:Connect(function() S[key] = not S[key] render() if cb then cb(S[key]) end end)
+	render()
+end
+local function slider(page, text, min, max, key, step, cb)
+	local r = row(page, 50)
+	txt(r, text, { Position = UDim2.fromOffset(10, 4), Size = UDim2.new(1, -80, 0, 18) })
+	local val = txt(r, tostring(S[key]), { Position = UDim2.new(1, -66, 0, 4), Size = UDim2.fromOffset(56, 18), TextXAlignment = Enum.TextXAlignment.Right, TextColor3 = SUB })
+	local bar = new("Frame", { Size = UDim2.new(1, -20, 0, 8), Position = UDim2.new(0, 10, 0, 32), BackgroundColor3 = OFFC, Active = true, Parent = r }, { new("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+	local fill = new("Frame", { Size = UDim2.fromScale((S[key] - min) / (max - min), 1), BackgroundColor3 = ACCENT, BorderSizePixel = 0, Parent = bar }, { new("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+	local page_ = page
+	local dragging = false
+	local function setFromX(x)
+		local a = math.clamp((x - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1), 0, 1)
+		local v = math.floor((min + (max - min) * a) / step + 0.5) * step
+		v = math.clamp(v, min, max)
+		S[key] = v
+		fill.Size = UDim2.fromScale((v - min) / (max - min), 1)
+		val.Text = tostring(v)
+		if cb then cb(v) end
+	end
+	bar.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			dragging = true page_.ScrollingEnabled = false setFromX(i.Position.X)
+		end
+	end)
+	track(UIS.InputChanged:Connect(function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then setFromX(i.Position.X) end
+	end))
+	track(UIS.InputEnded:Connect(function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then
+			dragging = false page_.ScrollingEnabled = true
+		end
+	end))
+end
+local function button(page, text, cb, color, textColor)
+	local b = new("TextButton", {
+		Text = text, Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = color or ACCENT, TextColor3 = textColor or TEXT,
+		Font = Enum.Font.GothamBold, TextSize = 13, Parent = page,
+	}, { corner(8) })
+	b.MouseButton1Click:Connect(cb)
+	return b
+end
+local function listBox(page, text, list)
+	local r = row(page, 52)
+	txt(r, text .. " (comma separated)", { Position = UDim2.fromOffset(10, 3), Size = UDim2.new(1, -20, 0, 16), TextSize = 11, TextColor3 = SUB })
+	local tb = new("TextBox", {
+		Text = table.concat(list, ", "), Size = UDim2.new(1, -20, 0, 26), Position = UDim2.fromOffset(10, 21), BackgroundColor3 = BG,
+		TextColor3 = TEXT, Font = Enum.Font.Gotham, TextSize = 12, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left, Parent = r,
+	}, { corner(6) })
+	tb.FocusLost:Connect(function()
+		table.clear(list)
+		for w in tb.Text:gmatch("[^,]+") do
+			w = w:gsub("^%s+", ""):gsub("%s+$", ""):lower()
+			if w ~= "" then list[#list + 1] = w end
+		end
+		task.spawn(scan)
+	end)
+end
+
+local function multiDropdown(page, title, sel)
+	local open = false
+	local counts = {}
+	local visibleKeys = {}
+	local lastSig = ""
+	local header = new("TextButton", {
+		Text = "", Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = PANEL, BackgroundTransparency = 0.25, AutoButtonColor = false, Parent = page,
+	}, { corner(8) })
+	local lbl = txt(header, "", { Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -40, 1, 0) })
+	local arrow = txt(header, "▾", { Position = UDim2.new(1, -30, 0, 0), Size = UDim2.fromOffset(20, 34), TextXAlignment = Enum.TextXAlignment.Center })
+	local panel = new("ScrollingFrame", {
+		Size = UDim2.new(1, 0, 0, 200), BackgroundColor3 = BG, BackgroundTransparency = 0.1, BorderSizePixel = 0, ScrollBarThickness = 3,
+		AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), Visible = false, Parent = page,
+	}, {
+		corner(8),
+		new("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }),
+		new("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4), PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4) }),
+	})
+
+	local function updateLabel()
+		local n = 0
+		for _ in pairs(sel.keys) do n += 1 end
+		lbl.Text = string.format("%s  (%s selected)", title, sel.all and "All" or tostring(n))
+	end
+	local function computeCounts()
+		counts = {}
+		for _, unit in ipairs(World.grabbables) do
+			if unit.Parent then
+				local ln = unit.Name:lower()
+				for key, kws in pairs(CatalogByKey) do
+					for _, k in ipairs(kws) do
+						if ln:find(k, 1, true) then counts[key] = (counts[key] or 0) + 1 break end
+					end
+				end
+			end
+		end
+	end
+
+	local rebuild
+	local function flip(key)
+		if sel.all then
+			sel.all = false
+			for _, k in ipairs(visibleKeys) do sel.keys[k] = true end
+		end
+		if sel.keys[key] then sel.keys[key] = nil else sel.keys[key] = true end
+		updateLabel()
+		rebuild()
+	end
+	rebuild = function()
+		local pos = panel.CanvasPosition
+		for _, c in ipairs(panel:GetChildren()) do
+			if c:IsA("GuiObject") then c:Destroy() end
+		end
+		visibleKeys = {}
+		local order = 0
+		local function nextOrder() order += 1 return order end
+		local function heading(text)
+			txt(panel, text, { Size = UDim2.new(1, 0, 0, 18), LayoutOrder = nextOrder(), TextSize = 11, TextColor3 = SUB, Font = Enum.Font.GothamBold })
+		end
+		local function addRow(label, on, onClick, bold)
+			local b = new("TextButton", {
+				Text = "", Size = UDim2.new(1, 0, 0, 24), BackgroundColor3 = PANEL, BackgroundTransparency = 0.5,
+				AutoButtonColor = false, LayoutOrder = nextOrder(), Parent = panel,
+			}, { corner(6) })
+			new("Frame", { Size = UDim2.fromOffset(14, 14), Position = UDim2.new(0, 8, 0.5, -7), BackgroundColor3 = on and ACCENT or OFFC, Parent = b }, { corner(3) })
+			txt(b, label, { Position = UDim2.fromOffset(30, 0), Size = UDim2.new(1, -36, 1, 0), TextSize = 12, Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham })
+			b.MouseButton1Click:Connect(onClick)
+		end
+
+		addRow("Select All", sel.all, function()
+			sel.all = not sel.all
+			table.clear(sel.keys)
+			updateLabel()
+			rebuild()
+		end, true)
+		for _, grp in ipairs(Catalog) do
+			heading(grp.group:upper())
+			for _, e in ipairs(grp.entries) do
+				local key = "c:" .. e[1]
+				visibleKeys[#visibleKeys + 1] = key
+				addRow(string.format("%s  (%d)", e[1], counts[key] or 0), sel.all or sel.keys[key] == true, function() flip(key) end)
+			end
+		end
+		local names = {}
+		for name in pairs(World.detected) do names[#names + 1] = name end
+		table.sort(names, function(x, y)
+			local cx, cy = World.detected[x], World.detected[y]
+			if cx ~= cy then return cx > cy end
+			return x < y
+		end)
+		heading("DETECTED IN WORLD (unanchored, top 60 by count)")
+		if #names == 0 then
+			heading("nothing detected yet (scan runs every 2.5s)")
+		end
+		for i = 1, math.min(#names, 60) do
+			local key = "d:" .. names[i]
+			visibleKeys[#visibleKeys + 1] = key
+			addRow(string.format("%s  (%d)", names[i], World.detected[names[i]]), sel.all or sel.keys[key] == true, function() flip(key) end)
+		end
+		panel.CanvasPosition = pos
+	end
+
+	header.MouseButton1Click:Connect(function()
+		open = not open
+		panel.Visible = open
+		arrow.Text = open and "▴" or "▾"
+		if open then computeCounts() rebuild() end
+	end)
+	scanHooks[#scanHooks + 1] = function()
+		if not open then return end
+		local n = 0
+		for _ in pairs(World.detected) do n += 1 end
+		local sig = #World.grabbables .. ":" .. n
+		if sig ~= lastSig then
+			lastSig = sig
+			computeCounts()
+			rebuild()
+		end
+	end
+	updateLabel()
+end
+
+-- ===================== UNLOAD =====================
+local esp = {}
+local function espRemove(k)
+	local e = esp[k]
+	if e then pcall(function() e.hl:Destroy() e.bb:Destroy() end) esp[k] = nil end
+end
+local camFovOrig
+
+local function Unload()
+	if unloaded then return end
+	unloaded = true
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	pcall(restoreBoat)
+	local cam = Workspace.CurrentCamera
+	if cam and camFovOrig then pcall(function() cam.FieldOfView = camFovOrig end) end
+	for k in pairs(esp) do espRemove(k) end
+	pcall(function() gui:Destroy() end)
+	env.SeaHubUnload = nil
+end
+env.SeaHubUnload = Unload
+
+local function confirmUnload()
+	if main:FindFirstChild("Confirm") then return end
+	main.Visible = true
+	body.Visible = true
+	local dim = new("Frame", {
+		Name = "Confirm", Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.45,
+		Active = true, ZIndex = 50, Parent = main,
+	}, { corner(12) })
+	local box = new("Frame", {
+		Size = UDim2.fromOffset(340, 150), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		BackgroundColor3 = PANEL, ZIndex = 51, Parent = dim,
+	}, { corner(12), new("UIStroke", { Color = Color3.fromRGB(70, 100, 170), Transparency = 0.4 }) })
+	txt(box, "Unload Script", { Size = UDim2.new(1, -24, 0, 22), Position = UDim2.fromOffset(16, 12), Font = Enum.Font.GothamBold, TextSize = 15, ZIndex = 52 })
+	txt(box, "Are you sure you want to unload this script?", {
+		Size = UDim2.new(1, -32, 0, 40), Position = UDim2.fromOffset(16, 40), TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top,
+		TextColor3 = SUB, ZIndex = 52,
+	})
+	local yes = new("TextButton", {
+		Text = "Yes", Size = UDim2.new(0.5, -22, 0, 34), Position = UDim2.new(0, 16, 1, -50), BackgroundColor3 = RED,
+		TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 14, ZIndex = 52, Parent = box,
+	}, { corner(8) })
+	local no = new("TextButton", {
+		Text = "No", Size = UDim2.new(0.5, -22, 0, 34), Position = UDim2.new(0.5, 6, 1, -50), BackgroundColor3 = Color3.new(1, 1, 1),
+		TextColor3 = Color3.fromRGB(20, 25, 40), Font = Enum.Font.GothamBold, TextSize = 14, ZIndex = 52, Parent = box,
+	}, { corner(8) })
+	yes.MouseButton1Click:Connect(Unload)
+	no.MouseButton1Click:Connect(function() dim:Destroy() end)
+end
+
+local minimized = false
+topBtn("—", 66, OFFC, function() minimized = not minimized body.Visible = not minimized main.Size = minimized and UDim2.fromOffset(580, 38) or UDim2.fromOffset(580, 350) end)
+topBtn("✕", 34, RED, confirmUnload)
+
+-- ===================== TABS =====================
+local home = addTab("Home")
+local combat = addTab("Combat")
+local items = addTab("Items")
+local bring = addTab("Auto Bring")
+local boat = addTab("Boat")
+local visuals = addTab("Visuals")
+local settings = addTab("Settings")
+
+-- Home
+do
+	local card = new("Frame", { Size = UDim2.new(1, 0, 0, 136), BackgroundColor3 = PANEL, BackgroundTransparency = 0.25, Parent = home }, { corner(10) })
+	txt(card, "Latest Update", { Position = UDim2.fromOffset(12, 8), Size = UDim2.new(1, -24, 0, 18), Font = Enum.Font.GothamBold, TextSize = 14 })
+	txt(card, "UPDATED  " .. VERSION, { Position = UDim2.fromOffset(12, 30), Size = UDim2.new(1, -24, 0, 16), TextColor3 = ACCENT, Font = Enum.Font.GothamBold, TextSize = 12 })
+	txt(card, "- Kill Aura, Auto Chest, Auto Get Children\n- Bring Items to Grinder / Fire\n- Boat Speed slider\n- ESP (players, children, chests, items) + FOV\n- Safe unload with confirmation", {
+		Position = UDim2.fromOffset(12, 50), Size = UDim2.new(1, -24, 0, 80), TextYAlignment = Enum.TextYAlignment.Top, TextSize = 12, TextColor3 = SUB,
+	})
+	local status = txt(home, "Scanning...", {
+		Size = UDim2.new(1, 0, 0, 80), TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top, TextSize = 12, TextColor3 = SUB,
+	})
+	onScanned = function()
+		status.Text = string.format(
+			"World scan (name patterns are guesses):\nGrinder: %d   Fire: %d   Chests: %d\nChildren: %d   Items: %d   NPC humanoids: %d",
+			#World.grinders, #World.fires, #World.chests, #World.children, #World.items, #World.humanoids)
+	end
+	button(home, "Copy Update Log!", function()
+		if setclipboard then
+			setclipboard("100 Days at Sea Hub " .. VERSION .. "\nKill Aura, Auto Chest, Auto Children, Bring Items, Boat Speed, ESP, FOV, Unload")
+			toast("Update log copied")
+		else
+			toast("setclipboard not available")
+		end
+	end)
+end
+
+-- Combat
+section(combat, "COMBAT")
+toggle(combat, "Kill Aura", "killAura")
+slider(combat, "Aura range (studs)", 5, 60, "auraRange", 1)
+txt(combat, "Uses your equipped Tool (Activate). Optional RemoteEvent name in Settings.", { Size = UDim2.new(1, 0, 0, 30), TextWrapped = true, TextSize = 11, TextColor3 = SUB, TextYAlignment = Enum.TextYAlignment.Top })
+
+-- Items
+section(items, "AUTOMATION")
+toggle(items, "Auto Chest", "autoChest")
+toggle(items, "Auto Get Children", "autoChild")
+
+-- Auto Bring
+local function countMatching(sel)
+	local n = 0
+	for _, unit in ipairs(World.grabbables) do
+		if unit.Parent and selectionMatches(sel, unit.Name:lower()) then n += 1 end
+	end
+	return n
+end
+local function bringSection(title, sel, key, targetKey, targetName)
+	section(bring, title)
+	multiDropdown(bring, "Items to bring", sel)
+	toggle(bring, "Auto Bring to " .. targetName, key)
+	local st = txt(bring, "", { Size = UDim2.new(1, 0, 0, 16), TextSize = 11, TextColor3 = SUB })
+	scanHooks[#scanHooks + 1] = function()
+		st.Text = string.format("%s found: %d  |  matching items in world: %d", targetName, #World[targetKey], countMatching(sel))
+	end
+end
+bringSection("AUTO BRING TO GRINDER", Sel.grinder, "autoGrinder", "grinders", "Grinder")
+bringSection("AUTO BRING TO FIRE (BONFIRE)", Sel.fire, "autoFire", "fires", "Fire")
+
+-- Boat
+section(boat, "BOAT")
+toggle(boat, "Boat speed boost (while seated)", "boat")
+slider(boat, "Speed multiplier", 1, 5, "boatMult", 0.1)
+txt(boat, "VehicleSeat boats: scales MaxSpeed/Torque. Other boats: velocity boost, cap uncalibrated.", { Size = UDim2.new(1, 0, 0, 30), TextWrapped = true, TextSize = 11, TextColor3 = SUB, TextYAlignment = Enum.TextYAlignment.Top })
+
+-- Visuals
+section(visuals, "ESP")
+toggle(visuals, "Players", "espPlayers")
+toggle(visuals, "Children", "espChildren")
+toggle(visuals, "Chests", "espChests")
+toggle(visuals, "Items", "espItems")
+section(visuals, "CAMERA")
+toggle(visuals, "Custom FOV", "fov", function(on)
+	local cam = Workspace.CurrentCamera
+	if on then camFovOrig = cam.FieldOfView elseif camFovOrig then cam.FieldOfView = camFovOrig end
+end)
+slider(visuals, "Field of view", 30, 120, "fovValue", 1)
+
+-- Settings
+section(settings, "NAME PATTERNS (edit if the scan finds nothing)")
+listBox(settings, "Grinder", Config.GrinderNames)
+listBox(settings, "Fire", Config.FireNames)
+listBox(settings, "Chest", Config.ChestNames)
+listBox(settings, "Child", Config.ChildNames)
+listBox(settings, "ESP item names", Config.ItemNames)
+do
+	local r = row(settings, 52)
+	txt(r, "Attack RemoteEvent name (optional)", { Position = UDim2.fromOffset(10, 3), Size = UDim2.new(1, -20, 0, 16), TextSize = 11, TextColor3 = SUB })
+	local tb = new("TextBox", {
+		Text = Config.AttackRemote, Size = UDim2.new(1, -20, 0, 26), Position = UDim2.fromOffset(10, 21), BackgroundColor3 = BG,
+		TextColor3 = TEXT, Font = Enum.Font.Gotham, TextSize = 12, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left, Parent = r,
+	}, { corner(6) })
+	tb.FocusLost:Connect(function() Config.AttackRemote = tb.Text:gsub("^%s+", ""):gsub("%s+$", "") remoteCache = nil end)
+end
+section(settings, "SCRIPT")
+txt(settings, "RightShift hides / shows the window.", { Size = UDim2.new(1, 0, 0, 16), TextSize = 11, TextColor3 = SUB })
+button(settings, "Unload Script", confirmUnload, RED)
+
+selectTab("Home")
+
+track(UIS.InputBegan:Connect(function(i, gp)
+	if not gp and i.KeyCode == Enum.KeyCode.RightShift then main.Visible = not main.Visible end
+end))
+
+-- ===================== ESP =====================
+local function espAdd(key, adornee, label, color)
+	if esp[key] then return end
+	local part = adornee:IsA("Model") and (adornee.PrimaryPart or adornee:FindFirstChildWhichIsA("BasePart", true)) or adornee
+	if not part then return end
+	local hl = new("Highlight", {
+		Adornee = adornee, FillColor = color, OutlineColor = color, FillTransparency = 0.7,
+		DepthMode = Enum.HighlightDepthMode.AlwaysOnTop, Parent = espFolder,
+	})
+	local bb = new("BillboardGui", { Adornee = part, AlwaysOnTop = true, Size = UDim2.fromOffset(140, 18), StudsOffset = Vector3.new(0, 3, 0), Parent = espFolder })
+	local tl = new("TextLabel", {
+		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = label, TextColor3 = color, TextStrokeTransparency = 0.4,
+		Font = Enum.Font.GothamBold, TextSize = 12, Parent = bb,
+	})
+	esp[key] = { hl = hl, bb = bb, tl = tl, label = label, part = part, adornee = adornee }
+end
+
+local function espRefresh()
+	local want, count = {}, 0
+	local function add(inst, label, color)
+		if count >= 30 then return end -- Highlight instances are capped by the engine
+		count += 1
+		want[inst] = true
+		espAdd(inst, inst, label, color)
+	end
+	if S.espPlayers then
+		for _, pl in ipairs(Players:GetPlayers()) do
+			if pl ~= LP and pl.Character then add(pl.Character, pl.Name, Color3.fromRGB(255, 80, 80)) end
+		end
+	end
+	if S.espChildren then for _, i in ipairs(World.children) do if i.Parent then add(i, "Child", Color3.fromRGB(255, 200, 80)) end end end
+	if S.espChests then for _, i in ipairs(World.chests) do if i.Parent then add(i, "Chest", Color3.fromRGB(80, 200, 255)) end end end
+	if S.espItems then for _, i in ipairs(World.items) do if i.Parent then add(i, i.Name, Color3.fromRGB(120, 255, 120)) end end end
+	for k, e in pairs(esp) do
+		if not want[k] or not e.adornee.Parent or not e.part.Parent then espRemove(k) end
+	end
+end
+
+-- ===================== LOOPS =====================
+local fps = 60
+track(RunService.Heartbeat:Connect(function(dt)
+	if dt > 0 then fps = fps * 0.9 + (1 / dt) * 0.1 end
+	if S.boat then
+		boatActive = true
+		safe(boatStep)
+	elseif boatActive then
+		boatActive = false
+		safe(restoreBoat)
+	end
+end))
+track(RunService.RenderStepped:Connect(function()
+	local cam = Workspace.CurrentCamera
+	if cam and S.fov then cam.FieldOfView = S.fovValue end
+end))
+
+loop(2.5, scan)
+loop(0.15, function() if S.killAura then auraStep() end end)
+loop(0.25, function()
+	if S.autoGrinder then bringStep(World.grinders, Sel.grinder) end
+	if S.autoFire then bringStep(World.fires, Sel.fire) end
+end)
+loop(0.6, function() if S.autoChest then interactNearest(World.chests, doneChest) end end)
+loop(0.6, function() if S.autoChild then interactNearest(World.children, doneChild) end end)
+loop(0.5, espRefresh)
+loop(0.25, function()
+	local root = getRoot()
+	for _, e in pairs(esp) do
+		if root and e.part.Parent then
+			e.tl.Text = string.format("%s [%dm]", e.label, (e.part.Position - root.Position).Magnitude)
+		end
+	end
+	chipFps.Text = string.format("%d fps", fps)
+	local ok, ping = pcall(function() return LP:GetNetworkPing() * 1000 end)
+	chipPing.Text = ok and string.format("%d ms", ping) or "-- ms"
+end)
+
+toast("Sea Hub loaded - RightShift to hide")
